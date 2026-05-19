@@ -21,20 +21,19 @@ console = Console()
 @app.command()
 def scan(
     path: Annotated[Path, typer.Argument(help="Directory to scan.")],
-    batch_size: Annotated[int, typer.Option("--batch-size", "-b", help="Number of files per batch for LLM analysis. Default: 50.")] = 50,
+    batch_size: Annotated[
+        int,
+        typer.Option("--batch-size", "-b", help="Number of files per batch for LLM analysis. Default: 50."),
+    ] = 50,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Print verbose progress output.")] = False,
-    force: Annotated[bool, typer.Option("--force", "-f", help="Override blacklist protection and scan system directories. DANGEROUS!")] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", "-f", help="Override blacklist protection and scan system directories. DANGEROUS!"),
+    ] = False,
 ) -> None:
-    """Scan a directory and classify files using LM Studio.
-
-    This command scans the specified directory recursively, collecting file metadata.
-    File classification against LM Studio happens in Phase 2.
-    Currently runs in DRY-RUN mode (no LLM calls are made).
-    """
-    dry_run_mode = True  # Phase 1: dry-run by default
-
+    """Scan a directory and classify files using LM Studio."""
     if verbose:
-        console.print(f"[bold]mac-file-scanner[/bold] (dry-run mode: {dry_run_mode})")
+        console.print("[bold]mac-file-scanner[/bold]")
         console.print(f"Scanning: {path}")
 
     # Validate path exists
@@ -46,16 +45,8 @@ def scan(
         console.print(f"[red]Error:[/red] Not a directory: {path}", err=True)
         raise typer.Exit(code=1)
 
-    # CLI-04: Graceful check for LM Studio availability
-    # This check is informational in Phase 1 — the actual LM Studio connection
-    # happens in Phase 2. We print the expected behavior.
-    lm_host = "localhost:1234"
     if verbose:
-        console.print(f"[dim]LM Studio endpoint: {lm_host} (checked in Phase 2)[/dim]")
-
-    # DRY-RUN banner
-    if dry_run_mode:
-        console.print("[yellow]DRY-RUN MODE:[/yellow] No files will be analyzed or deleted.")
+        console.print("[dim]9Router endpoint: localhost:20128[/dim]")
 
     # Print force warning
     if force:
@@ -79,11 +70,51 @@ def scan(
     for warning in warnings:
         console.print(f"[yellow]Warning:[/yellow] {warning}")
 
+    if not file_infos:
+        console.print("[yellow]No files found to classify.[/yellow]")
+        raise typer.Exit(code=0)
+
     # Summary output
     _print_scan_summary(file_infos, batch_size, verbose)
 
-    if dry_run_mode:
-        console.print("\n[dim]Phase 1 complete. Run with LM Studio (Phase 2) for actual file classification.[/dim]")
+    # Phase 2: LLM Classification
+    from scanner.llm_client import LLMError, classify_files
+
+    try:
+        classifications = classify_files(
+            file_infos,
+            batch_size=batch_size,
+            verbose=verbose,
+        )
+    except LLMError as e:
+        console.print(f"[red]LLM Error:[/red] {e}", err=True)
+        raise typer.Exit(code=1)
+
+    # Phase 3 + 4: TUI + Actions
+    from scanner.actions import export_shell_script, move_to_trash
+    from scanner.tui import ResultTUI
+
+    tui = ResultTUI(file_infos, classifications)
+    to_trash, to_export = tui.run()
+
+    # Execute trash actions
+    if to_trash:
+        trash_paths = [c.path for c in to_trash]
+        succeeded, failed = move_to_trash(trash_paths)
+        if succeeded:
+            console.print(f"[green]Moved {len(succeeded)} file(s) to Trash.[/green]")
+        if failed:
+            console.print(f"[red]Failed to move {len(failed)} file(s):[/red]")
+            for p, err in failed:
+                console.print(f"  [red]- {p}: {err}[/red]")
+
+    # Execute export actions
+    if to_export:
+        path_to_info = {fi.path: fi for fi in file_infos}
+        script_path = export_shell_script(to_export, path_to_info)
+        console.print(f"[green]Exported deletion script to:[/green] {script_path}")
+
+    console.print("\n[dim]Done.[/dim]")
 
 
 def _is_protected_path(path: Path) -> bool:
